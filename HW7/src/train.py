@@ -1,0 +1,300 @@
+"""Teacher forcing, token-normalized training, and model checkpoints."""
+
+from contextlib import nullcontext
+import csv
+import json
+from pathlib import Path
+import time
+
+import torch
+import torch.nn.functional as F
+from torch.nn.utils import clip_grad_norm_
+from torch.utils.checkpoint import checkpoint
+from tqdm.auto import tqdm
+from transformers import AutoConfig, get_linear_schedule_with_warmup
+
+from .config import LOSS_CHUNK_SIZE
+from .transformer.Models import Seq2SeqModel
+
+
+# ============================================================================
+# Teacher Forcing & Token Loss
+# ============================================================================
+def teacher_forcing_loss(model, batch):
+    """Return summed cross-entropy and the number of nonpadding prediction targets."""
+    ########################################################################
+    # TODO 7: Shift target sequences for teacher forcing and compute summed CE.
+    # Feed labels[:, :-1] into the decoder and predict labels[:, 1:].
+    # Ignore PAD tokens; return (summed_loss, number_of_nonpadding_targets).
+    ########################################################################
+    # 1. 將標準摘要錯開一個位置
+    labels = batch["labels"]
+
+    decoder_input_ids = labels[:, :-1]
+    targets = labels[:, 1:]
+
+    # 2. 輸入文章及正確的摘要前文，預測下一個token
+    logits = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        decoder_input_ids=decoder_input_ids,
+    )
+
+    # 3. 計算所有有效位置的cross-entropy總和
+    summed_loss = F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)),
+        targets.reshape(-1),
+        ignore_index=model.pad_id,
+        reduction="sum",
+    )
+
+    # 4. 計算有效的答案token數，排除PAD
+    token_count = targets.ne(model.pad_id).sum()
+
+    return summed_loss, token_count
+    ########################################################################
+    # End of your code
+    ########################################################################
+
+
+# ============================================================================
+# Training & Validation Epoch
+# ============================================================================
+def run_epoch(
+    model,
+    loader,
+    device,
+    optimizer=None,
+    scheduler=None,
+    scaler=None,
+    accumulation_steps=1,
+    max_grad_norm=1.0,
+    use_amp=False,
+):
+    """Run one epoch, normalizing loss and accumulated gradients by target token count."""
+    training = optimizer is not None
+    model.train(training)
+    loss_sum, token_count = 0.0, 0
+    iterator = iter(loader)
+    progress = tqdm(
+        total=len(loader),
+        desc="train" if training else "validation",
+        leave=False,
+        mininterval=10,
+    )
+
+    while True:
+        # Include the final partial accumulation window in the optimizer updates.
+        window = []
+        for _ in range(accumulation_steps if training else 1):
+            try:
+                window.append(next(iterator))
+            except StopIteration:
+                break
+        if not window:
+            break
+
+        # Weight all microbatches by their token counts instead of averaging batch losses.
+        denominator = sum(
+            int(batch["labels"][:, 1:].ne(model.pad_id).sum())
+            for batch in window
+        )
+        if denominator == 0:
+            raise ValueError("A batch has no prediction targets")
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+
+        for raw_batch in window:
+            batch = {
+                key: value.to(device) if torch.is_tensor(value) else value
+                for key, value in raw_batch.items()
+            }
+            context = (
+                torch.autocast("cuda", dtype=torch.float16)
+                if use_amp
+                else nullcontext()
+            )
+            with torch.set_grad_enabled(training), context:
+                loss, count = teacher_forcing_loss(model, batch)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite loss; check inputs, masks, and learning rate")
+            if training:
+                scaler.scale(loss / denominator).backward()
+
+            loss_sum += float(loss.detach())
+            token_count += int(count)
+            progress.update(1)
+            progress.set_postfix(loss=f"{loss_sum / token_count:.4f}", refresh=False)
+
+        if training:
+            # Unscale gradients before clipping; AMP may skip non-finite updates.
+            scaler.unscale_(optimizer)
+            clip_grad_norm_(
+                (p for p in model.parameters() if p.requires_grad),
+                max_grad_norm,
+                error_if_nonfinite=not scaler.is_enabled(),
+            )
+            previous_scale = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+
+            # Advance the scheduler only when the optimizer update was not skipped.
+            if scheduler is not None and scaler.get_scale() >= previous_scale:
+                scheduler.step()
+
+    progress.close()
+    return loss_sum / max(token_count, 1)
+
+
+# ============================================================================
+# Checkpoint Saving & Loading
+# ============================================================================
+def save_checkpoint(path, model, optimizer, scheduler, scaler, epoch):
+    """Save model settings and training state, then replace the checkpoint file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    torch.save(
+        {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "model_config": model.model_config(),
+        },
+        temporary,
+    )
+    temporary.replace(path)
+
+
+def load_model(path, device="cpu"):
+    """Rebuild the saved architecture and restore its weights for evaluation or prediction."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    options = dict(state["model_config"])
+
+    # Restore the encoder architecture without downloading pretrained weights again.
+    encoder_config = dict(options.pop("encoder_config"))
+    model_type = encoder_config.pop("model_type")
+    encoder_config = AutoConfig.for_model(model_type, **encoder_config)
+    model = Seq2SeqModel(pretrained=False, encoder_config=encoder_config, **options)
+    model.load_state_dict(state["model_state_dict"])
+    return model.to(device)
+
+
+# ============================================================================
+# Model Training
+# ============================================================================
+def fit(
+    model,
+    train_loader,
+    val_loader,
+    output_dir,
+    device,
+    epochs=10,
+    learning_rate=1e-4,
+    weight_decay=0.001,
+    accumulation_steps=8,
+    use_amp=True,
+    resume=False,
+):
+    """Train the model and select the checkpoint with the lowest validation token loss."""
+    if epochs < 1 or accumulation_steps < 1:
+        raise ValueError("epochs and accumulation_steps must be positive")
+
+    device = torch.device(device)
+    use_amp = bool(use_amp and device.type == "cuda")
+    model.to(device)
+
+    # Update only trainable parameters, including the encoder when it is unfrozen.
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad),
+        lr=learning_rate,
+        weight_decay=weight_decay,
+    )
+
+    # Warm up for 10% of optimizer updates, then decrease the learning rate linearly.
+    updates_per_epoch = (len(train_loader) + accumulation_steps - 1) // accumulation_steps
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=int(epochs * updates_per_epoch * 0.1),
+        num_training_steps=epochs * updates_per_epoch,
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    history = []
+    best_val_loss = float("inf")
+    first_epoch = 1
+    history_path = output_dir / "history.csv"
+    latest_path = output_dir / "latest.pt"
+
+    # Resume model weights, optimizer state, and the completed-epoch history together.
+    if latest_path.exists():
+        if not resume:
+            raise FileExistsError("Checkpoint exists; use resume=True or another output directory")
+        state = torch.load(latest_path, map_location=device, weights_only=True)
+        model.load_state_dict(state["model_state_dict"])
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        scheduler.load_state_dict(state["scheduler_state_dict"])
+        scaler.load_state_dict(state["scaler_state_dict"])
+        first_epoch = state["epoch"] + 1
+        with history_path.open(newline="") as stream:
+            history = list(csv.DictReader(stream))
+        best_val_loss = min(float(row["val_loss"]) for row in history)
+        del state
+
+    for epoch in range(first_epoch, epochs + 1):
+        started = time.monotonic()
+
+        # Training
+        train_loss = run_epoch(
+            model,
+            train_loader,
+            device,
+            optimizer,
+            scheduler,
+            scaler,
+            accumulation_steps=accumulation_steps,
+            use_amp=use_amp,
+        )
+
+        # Validation
+        val_loss = run_epoch(model, val_loader, device, use_amp=use_amp)
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "learning_rate": optimizer.param_groups[0]["lr"],
+            "seconds": time.monotonic() - started,
+        })
+
+        # Keep both the most recent weights and the best validation-loss weights.
+        save_checkpoint(output_dir / "latest.pt", model, optimizer, scheduler, scaler, epoch)
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            save_checkpoint(output_dir / "best.pt", model, optimizer, scheduler, scaler, epoch)
+
+        with (output_dir / "history.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(history[0]))
+            writer.writeheader()
+            writer.writerows(history)
+
+        print(
+            f"Epoch {epoch}/{epochs} | "
+            f"Train loss: {train_loss:.4f} | Val loss: {val_loss:.4f}",
+            flush=True,
+        )
+
+        status = {
+            "state": "trained" if epoch == epochs else "training",
+            "epoch": epoch,
+            "epochs": epochs,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+        }
+        (output_dir / "status.json").write_text(json.dumps(status, indent=2) + "\n")
+
+    return history
