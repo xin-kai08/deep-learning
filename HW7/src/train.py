@@ -13,7 +13,10 @@ from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 from transformers import AutoConfig, get_linear_schedule_with_warmup
 
-from .config import LOSS_CHUNK_SIZE
+from .config import (
+    ACCUMULATION_STEPS, ENCODER_LEARNING_RATE, EPOCHS, LEARNING_RATE,
+    WARMUP_RATIO, WEIGHT_DECAY,
+)
 from .transformer.Models import Seq2SeqModel
 
 
@@ -172,6 +175,9 @@ def load_model(path, device="cpu"):
     """Rebuild the saved architecture and restore its weights for evaluation or prediction."""
     state = torch.load(path, map_location="cpu", weights_only=True)
     options = dict(state["model_config"])
+    # Legacy checkpoints used a 2*hidden FFN and stochastic generation.
+    options.setdefault("decoder_ffn_dim", None)
+    options.setdefault("generation_sampling", True)
 
     # Restore the encoder architecture without downloading pretrained weights again.
     encoder_config = dict(options.pop("encoder_config"))
@@ -180,6 +186,24 @@ def load_model(path, device="cpu"):
     model = Seq2SeqModel(pretrained=False, encoder_config=encoder_config, **options)
     model.load_state_dict(state["model_state_dict"])
     return model.to(device)
+
+
+def optimizer_parameter_groups(model, learning_rate, encoder_learning_rate):
+    """Separate encoder LR by parameter identity; tied weights occur exactly once."""
+    encoder_ids = {id(p) for p in model.encoder.parameters()}
+    groups = {"decoder": [], "encoder": []}
+    seen = set()
+    for parameter in model.parameters():
+        if not parameter.requires_grad or id(parameter) in seen:
+            continue
+        seen.add(id(parameter))
+        name = "encoder" if id(parameter) in encoder_ids else "decoder"
+        groups[name].append(parameter)
+    return [
+        {"params": parameters, "lr": encoder_learning_rate if name == "encoder" else learning_rate,
+         "name": name}
+        for name, parameters in groups.items() if parameters
+    ]
 
 
 # ============================================================================
@@ -191,33 +215,38 @@ def fit(
     val_loader,
     output_dir,
     device,
-    epochs=10,
-    learning_rate=1e-4,
-    weight_decay=0.001,
-    accumulation_steps=8,
+    epochs=EPOCHS,
+    learning_rate=LEARNING_RATE,
+    weight_decay=WEIGHT_DECAY,
+    accumulation_steps=ACCUMULATION_STEPS,
     use_amp=True,
     resume=False,
+    encoder_learning_rate=ENCODER_LEARNING_RATE,
+    warmup_ratio=WARMUP_RATIO,
 ):
     """Train the model and select the checkpoint with the lowest validation token loss."""
     if epochs < 1 or accumulation_steps < 1:
         raise ValueError("epochs and accumulation_steps must be positive")
 
+    if not 0 <= warmup_ratio < 1:
+        raise ValueError("warmup_ratio must be in [0, 1)")
+    if learning_rate <= 0 or encoder_learning_rate <= 0:
+        raise ValueError("learning rates must be positive")
+
     device = torch.device(device)
     use_amp = bool(use_amp and device.type == "cuda")
     model.to(device)
 
-    # Update only trainable parameters, including the encoder when it is unfrozen.
     optimizer = torch.optim.AdamW(
-        (p for p in model.parameters() if p.requires_grad),
-        lr=learning_rate,
+        optimizer_parameter_groups(model, learning_rate, encoder_learning_rate),
         weight_decay=weight_decay,
     )
 
-    # Warm up for 10% of optimizer updates, then decrease the learning rate linearly.
+    # Warm up both groups proportionally, then decay linearly.
     updates_per_epoch = (len(train_loader) + accumulation_steps - 1) // accumulation_steps
     scheduler = get_linear_schedule_with_warmup(
         optimizer,
-        num_warmup_steps=int(epochs * updates_per_epoch * 0.1),
+        num_warmup_steps=int(epochs * updates_per_epoch * warmup_ratio),
         num_training_steps=epochs * updates_per_epoch,
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -231,9 +260,9 @@ def fit(
     latest_path = output_dir / "latest.pt"
 
     # Resume model weights, optimizer state, and the completed-epoch history together.
-    if latest_path.exists():
-        if not resume:
-            raise FileExistsError("Checkpoint exists; use resume=True or another output directory")
+    if resume:
+        if not latest_path.exists():
+            raise FileNotFoundError("resume=True requires latest.pt")
         state = torch.load(latest_path, map_location=device, weights_only=True)
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
@@ -242,8 +271,19 @@ def fit(
         first_epoch = state["epoch"] + 1
         with history_path.open(newline="") as stream:
             history = list(csv.DictReader(stream))
+        for row in history:
+            row.setdefault("encoder_learning_rate", 0.0)
         best_val_loss = min(float(row["val_loss"]) for row in history)
         del state
+    else:
+        # Only reset artifacts when the user actually starts fit(), never on import.
+        # Remove stale checkpoints so a failed new run cannot evaluate old weights.
+        for name in ("best.pt", "latest.pt", "history.csv", "status.json"):
+            (output_dir / name).unlink(missing_ok=True)
+        history_path.write_text("epoch,train_loss,val_loss,learning_rate,encoder_learning_rate,seconds\n")
+        (output_dir / "status.json").write_text(
+            json.dumps({"state": "training", "epoch": 0, "epochs": epochs}, indent=2) + "\n"
+        )
 
     for epoch in range(first_epoch, epochs + 1):
         started = time.monotonic()
@@ -268,6 +308,10 @@ def fit(
             "train_loss": train_loss,
             "val_loss": val_loss,
             "learning_rate": optimizer.param_groups[0]["lr"],
+            "encoder_learning_rate": next(
+                (group["lr"] for group in optimizer.param_groups if group["name"] == "encoder"),
+                0.0,
+            ),
             "seconds": time.monotonic() - started,
         })
 

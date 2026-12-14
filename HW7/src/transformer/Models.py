@@ -10,6 +10,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from ..config import (
     DECODER_LAYERS,
+    DECODER_FFN_DIM,
     DROPOUT,
     FREEZE_ENCODER,
     GRADIENT_CHECKPOINTING,
@@ -64,12 +65,13 @@ class Decoder(nn.Module):
         pad_id,
         max_length,
         dropout,
+        d_inner=None,
     ):
         super().__init__()
 
         ########################################################################
         # TODO 5: Create token embeddings, positional encoding, decoder layers,
-        # dropout, and a final layer norm. Feed-forward width is 2 * d_model.
+        # dropout, and a final layer norm. Width is configurable.
         ########################################################################
         # Token ID轉成向量；PAD對應的embedding不透過此層更新
         self.trg_word_emb = nn.Embedding(
@@ -85,7 +87,7 @@ class Decoder(nn.Module):
         self.layer_stack = nn.ModuleList([
             DecoderLayer(
                 d_model=d_model,
-                d_inner=2 * d_model,
+                d_inner=d_inner if d_inner is not None else 2 * d_model,
                 n_head=n_head,
                 dropout=dropout,
             )
@@ -186,6 +188,8 @@ class Seq2SeqModel(nn.Module):
         pretrained=True,
         encoder_config=None,
         tokenizer=None,
+        decoder_ffn_dim=DECODER_FFN_DIM,
+        generation_sampling=SAMPLING,
     ):
         super().__init__()
         self.model_name = model_name
@@ -196,6 +200,7 @@ class Seq2SeqModel(nn.Module):
         self.decoder_layers = decoder_layers
         self.n_head = n_head
         self.dropout = dropout
+        self.generation_sampling = generation_sampling
 
         # Load the assigned pretrained encoder and its tokenizer.
         self.tokenizer = tokenizer or AutoTokenizer.from_pretrained(
@@ -215,6 +220,7 @@ class Seq2SeqModel(nn.Module):
 
         # BERT-style tokenizers use CLS/SEP in place of BOS/EOS.
         hidden_size = self.encoder.config.hidden_size
+        self.decoder_ffn_dim = decoder_ffn_dim if decoder_ffn_dim is not None else 2 * hidden_size
         self.pad_id = self.tokenizer.pad_token_id
         self.bos_id = self.tokenizer.bos_token_id
         self.eos_id = self.tokenizer.eos_token_id
@@ -233,6 +239,7 @@ class Seq2SeqModel(nn.Module):
             self.pad_id,
             max_target_length,
             dropout,
+            d_inner=self.decoder_ffn_dim,
         )
         self.decoder.gradient_checkpointing = GRADIENT_CHECKPOINTING
         self.output_projection = nn.Linear(hidden_size, len(self.tokenizer), bias=False)
@@ -246,6 +253,10 @@ class Seq2SeqModel(nn.Module):
         if freeze_encoder:
             self.encoder.requires_grad_(False)
             self.encoder.eval()
+        elif GRADIENT_CHECKPOINTING:
+            self.encoder.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
 
     def train(self, mode=True):
         """Keep a frozen encoder in eval mode while the decoder is training."""
@@ -341,12 +352,14 @@ class Seq2SeqModel(nn.Module):
         input_ids,
         attention_mask,
         max_new_tokens=None,
-        sampling=SAMPLING,
+        sampling=None,
         top_k=TOP_K,
         top_p=TOP_P,
         use_cache=True,
     ):
         """Generate summaries using greedy decoding or top-k/top-p sampling."""
+        if sampling is None:
+            sampling = self.generation_sampling
         if self.training:
             raise RuntimeError("Call model.eval() before generation")
         if max_new_tokens is None:
@@ -433,6 +446,8 @@ class Seq2SeqModel(nn.Module):
             "model_name": self.model_name,
             "revision": self.revision,
             "decoder_layers": self.decoder_layers,
+            "decoder_ffn_dim": self.decoder_ffn_dim,
+            "generation_sampling": self.generation_sampling,
             "n_head": self.n_head,
             "dropout": self.dropout,
             "freeze_encoder": self.freeze_encoder,
