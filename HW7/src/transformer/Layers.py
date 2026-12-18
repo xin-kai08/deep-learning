@@ -2,6 +2,8 @@
 
 import torch.nn as nn
 
+from ..config import DROPOUT
+
 from .SubLayers import MultiHeadCrossAttention, MultiHeadSelfAttention, PositionwiseFeedForward
 
 
@@ -11,7 +13,7 @@ from .SubLayers import MultiHeadCrossAttention, MultiHeadSelfAttention, Position
 class DecoderLayer(nn.Module):
     """Causal self-attention -> encoder cross-attention -> feed-forward network."""
 
-    def __init__(self, d_model, d_inner, n_head, dropout=0.1):
+    def __init__(self, d_model, d_inner, n_head, dropout=DROPOUT):
         super().__init__()
         self.slf_attn = MultiHeadSelfAttention(n_head, d_model, dropout)
         self.enc_attn = MultiHeadCrossAttention(n_head, d_model, dropout)

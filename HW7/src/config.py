@@ -17,9 +17,9 @@ MAX_TARGET_LENGTH = 512
 DECODER_LAYERS = 6
 DECODER_FFN_DIM = 3072
 NUM_HEADS = 12
-DROPOUT = 0.1
+DROPOUT = 0.2
 
-# Fine-tune the encoder with a smaller learning rate than the new decoder.
+# Experiment 4: fine-tune the encoder; keep its built-in dropout unchanged.
 FREEZE_ENCODER = False
 
 
@@ -27,12 +27,13 @@ FREEZE_ENCODER = False
 # Training & Generation
 # ============================================================================
 SEED = 2026
-EPOCHS = 16
+EPOCHS = 20
+EARLY_STOPPING_PATIENCE = 3
 BATCH_SIZE = 4
-ACCUMULATION_STEPS = 8  # Single-GPU effective batch: 1 * 32 = 32.
+ACCUMULATION_STEPS = 8  # Single-GPU effective batch: 4 * 8 = 32.
 
 LEARNING_RATE = 2e-4  # Decoder / output projection.
-ENCODER_LEARNING_RATE = 1e-5
+ENCODER_LEARNING_RATE = 5e-6  # Smaller encoder updates than experiment 2.
 WEIGHT_DECAY = 0.01
 WARMUP_RATIO = 0.1
 

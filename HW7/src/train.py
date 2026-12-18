@@ -14,7 +14,7 @@ from tqdm.auto import tqdm
 from transformers import AutoConfig, get_linear_schedule_with_warmup
 
 from .config import (
-    ACCUMULATION_STEPS, ENCODER_LEARNING_RATE, EPOCHS, LEARNING_RATE,
+    ACCUMULATION_STEPS, EARLY_STOPPING_PATIENCE, ENCODER_LEARNING_RATE, EPOCHS, LEARNING_RATE,
     WARMUP_RATIO, WEIGHT_DECAY,
 )
 from .transformer.Models import Seq2SeqModel
@@ -223,6 +223,7 @@ def fit(
     resume=False,
     encoder_learning_rate=ENCODER_LEARNING_RATE,
     warmup_ratio=WARMUP_RATIO,
+    early_stopping_patience=EARLY_STOPPING_PATIENCE,
 ):
     """Train the model and select the checkpoint with the lowest validation token loss."""
     if epochs < 1 or accumulation_steps < 1:
@@ -233,6 +234,9 @@ def fit(
     if learning_rate <= 0 or encoder_learning_rate <= 0:
         raise ValueError("learning rates must be positive")
 
+    if not isinstance(early_stopping_patience, int) or early_stopping_patience < 1:
+        raise ValueError("early_stopping_patience must be a positive integer")
+
     device = torch.device(device)
     use_amp = bool(use_amp and device.type == "cuda")
     model.to(device)
@@ -242,7 +246,7 @@ def fit(
         weight_decay=weight_decay,
     )
 
-    # Warm up both groups proportionally, then decay linearly.
+    # Build the schedule for the full epoch cap, regardless of early stopping.
     updates_per_epoch = (len(train_loader) + accumulation_steps - 1) // accumulation_steps
     scheduler = get_linear_schedule_with_warmup(
         optimizer,
@@ -256,6 +260,8 @@ def fit(
     history = []
     best_val_loss = float("inf")
     first_epoch = 1
+    best_epoch = 0
+    epochs_without_improvement = 0
     history_path = output_dir / "history.csv"
     latest_path = output_dir / "latest.pt"
 
@@ -273,7 +279,15 @@ def fit(
             history = list(csv.DictReader(stream))
         for row in history:
             row.setdefault("encoder_learning_rate", 0.0)
-        best_val_loss = min(float(row["val_loss"]) for row in history)
+        # Reconstruct strict-improvement patience from completed history.
+        for row in history:
+            value = float(row["val_loss"])
+            if value < best_val_loss:
+                best_val_loss = value
+                best_epoch = int(row["epoch"])
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
         del state
     else:
         # Only reset artifacts when the user actually starts fit(), never on import.
@@ -282,8 +296,11 @@ def fit(
             (output_dir / name).unlink(missing_ok=True)
         history_path.write_text("epoch,train_loss,val_loss,learning_rate,encoder_learning_rate,seconds\n")
         (output_dir / "status.json").write_text(
-            json.dumps({"state": "training", "epoch": 0, "epochs": epochs}, indent=2) + "\n"
+            json.dumps({"state": "training", "completed": False, "epoch": 0, "epochs": epochs}, indent=2) + "\n"
         )
+
+    if resume and epochs_without_improvement >= early_stopping_patience:
+        raise ValueError("This run already reached early stopping; start a fresh run instead")
 
     for epoch in range(first_epoch, epochs + 1):
         started = time.monotonic()
@@ -319,7 +336,13 @@ def fit(
         save_checkpoint(output_dir / "latest.pt", model, optimizer, scheduler, scaler, epoch)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
+            best_epoch = epoch
+            epochs_without_improvement = 0
             save_checkpoint(output_dir / "best.pt", model, optimizer, scheduler, scaler, epoch)
+        else:
+            epochs_without_improvement += 1
+        early_stopped = epochs_without_improvement >= early_stopping_patience
+        completed = early_stopped or epoch == epochs
 
         with (output_dir / "history.csv").open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(history[0]))
@@ -333,12 +356,25 @@ def fit(
         )
 
         status = {
-            "state": "trained" if epoch == epochs else "training",
+            "state": "trained" if completed else "training",
+            "completed": completed,
+            "early_stopped": early_stopped,
+            "stop_reason": ("early_stopping" if early_stopped else "max_epochs") if completed else None,
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val_loss,
+            "epochs_without_improvement": epochs_without_improvement,
+            "early_stopping_patience": early_stopping_patience,
+            "scheduler_total_steps": epochs * updates_per_epoch,
+            "scheduler_warmup_steps": int(epochs * updates_per_epoch * warmup_ratio),
             "epoch": epoch,
             "epochs": epochs,
             "train_loss": train_loss,
             "val_loss": val_loss,
         }
         (output_dir / "status.json").write_text(json.dumps(status, indent=2) + "\n")
+
+        if early_stopped:
+            print(f"Early stopping at epoch {epoch}; best epoch: {best_epoch}", flush=True)
+            break
 
     return history

@@ -244,7 +244,8 @@ class Seq2SeqModel(nn.Module):
         self.decoder.gradient_checkpointing = GRADIENT_CHECKPOINTING
         self.output_projection = nn.Linear(hidden_size, len(self.tokenizer), bias=False)
 
-        # Copy encoder embeddings into separate trainable decoder weights.
+        # Preserve baseline initialization: copy original pretrained embeddings
+        # into independent decoder parameters; never load an earlier decoder.
         # Tie the decoder embedding and output projection to the same parameter.
         with torch.no_grad():
             self.decoder.trg_word_emb.weight.copy_(self.encoder.get_input_embeddings().weight)

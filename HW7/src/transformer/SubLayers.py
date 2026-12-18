@@ -2,6 +2,8 @@
 
 import torch
 import torch.nn as nn
+
+from ..config import DROPOUT
 import torch.nn.functional as F
 
 
@@ -11,7 +13,7 @@ import torch.nn.functional as F
 class MultiHeadSelfAttention(nn.Module):
     """Attend to permitted target positions and return features of shape (B, T, C)."""
 
-    def __init__(self, n_head, d_model, dropout=0.1):
+    def __init__(self, n_head, d_model, dropout=DROPOUT):
         super().__init__()
         if d_model % n_head:
             raise ValueError("d_model must be divisible by n_head")
@@ -85,7 +87,7 @@ class MultiHeadSelfAttention(nn.Module):
 class MultiHeadCrossAttention(nn.Module):
     """Use target queries and source keys/values when source and target lengths differ."""
 
-    def __init__(self, n_head, d_model, dropout=0.1):
+    def __init__(self, n_head, d_model, dropout=DROPOUT):
         super().__init__()
         if d_model % n_head:
             raise ValueError("d_model must be divisible by n_head")
@@ -165,7 +167,7 @@ class MultiHeadCrossAttention(nn.Module):
 class PositionwiseFeedForward(nn.Module):
     """Linear -> ReLU -> Linear, followed by dropout, residual addition, and layer norm."""
 
-    def __init__(self, d_model, d_inner, dropout=0.1):
+    def __init__(self, d_model, d_inner, dropout=DROPOUT):
         super().__init__()
         self.w_1 = nn.Linear(d_model, d_inner)
         self.w_2 = nn.Linear(d_inner, d_model)
